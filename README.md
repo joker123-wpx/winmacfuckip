@@ -3,6 +3,8 @@
 **局域网文件互传 · 高清屏幕共享 · 双向远程控制**  
 Mac 与 Windows 之间点对点直连：拖文件、看屏幕、直接操作对方的鼠标键盘。Rust + egui，单可执行文件，扁平现代界面，无账号、无云端中转。
 
+**下载 macOS 安装包**：[Mira-0.1.0-macOS-arm64.zip](https://github.com/joker123-wpx/winmacfuckip/releases/download/v0.1.0/Mira-0.1.0-macOS-arm64.zip) · [GitHub Release](https://github.com/joker123-wpx/winmacfuckip/releases/tag/v0.1.0)
+
 ![传输队列](docs/screenshots/01-transfer-queue.png)
 
 > 界面预览使用演示数据；`04-remote-control.png` 中的远程桌面是设计示例画面，并非真实用户屏幕。
@@ -162,7 +164,7 @@ git push -u origin main
 git bundle create ../mira-backup.bundle --all
 ```
 
-源码已推送至 `main`（提交与 `v0.1.0` 标签）；macOS 安装包已作为 GitHub Release 附件提供。当前推送 Token 没有 `workflow` scope，因此 GitHub Actions 需要按上文「启用 GitHub Actions」激活后才能自动产出 Windows zip；离线备份见 `dist/mira-source.bundle`。
+源码已推送至 `main`（提交与 `v0.1.0` 标签）；macOS 安装包已作为 [GitHub Release v0.1.0](https://github.com/joker123-wpx/winmacfuckip/releases/tag/v0.1.0) 附件提供。当前推送 Token 没有 `workflow` scope，因此 GitHub Actions 需要按上文「启用 GitHub Actions」激活后才能自动产出 Windows zip；离线备份见 `dist/mira-source.bundle`。
 
 ## License
 
