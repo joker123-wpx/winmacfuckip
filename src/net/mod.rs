@@ -8,7 +8,10 @@
 //! * concurrent outgoing / incoming file transfers with per-offer approval,
 //!   streaming chunks and atomic `.mira-part` saves
 //! * screen sharing: JPEG frames captured via [`crate::media`], streamed to
-//!   approved viewers (latest-frame coalescing), and watching a remote share
+//!   approved viewers (latest-frame coalescing), and watching a remote share;
+//!   while watching, [`NetCommand::SendInput`] forwards remote-control events
+//!   (mouse/keyboard/text) to the sharer, which applies them to the shared
+//!   monitor via [`crate::input::InputInjector`]
 //!
 //! The application should construct one `NetHandle` with [`NetHandle::start`],
 //! send [`NetCommand`]s via [`NetHandle::command`], poll [`NetHandle::try_recv`]
@@ -26,6 +29,7 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 
+use crate::input::InputEvent;
 use crate::media::{Quality, ScreenFrame};
 use crate::model::{FileMeta, LocalFile, Peer};
 
@@ -39,7 +43,6 @@ mod screen;
 mod server;
 
 pub(crate) use engine::Engine;
-pub(crate) use peer::{clean_device_name, clean_peer_name, detect_local_ip};
 
 /// Configuration for one [`NetHandle`].
 #[derive(Clone, Debug)]
@@ -72,6 +75,14 @@ pub enum NetCommand {
     StopSharing,
     Watch { peer: Peer },
     StopWatching,
+    /// Queue remote-control events for the peer currently being watched (the
+    /// viewer's UI calls this once per captured frame).  They are sent to the
+    /// sharer as `Message::Input` batches of at most 256 events while watching;
+    /// ignored when no watch session is active or the peer has not accepted
+    /// yet.  The queue is bounded (512 events, oldest dropped) and replaced on
+    /// every new `Watch`, so a slow connection can never grow an unbounded
+    /// backlog and stale input never reaches a new session.
+    SendInput { events: Vec<InputEvent> },
     /// Answer an `IncomingFileOffer` / `IncomingViewRequest` by its request id.
     Respond { request_id: u64, accept: bool },
 }
@@ -234,7 +245,7 @@ impl NetHandle {
     }
 
     /// Latest JPEG received from the peer being watched.  `width`/`height` are
-    /// 159 and the UI codec infers the dimensions from the JPEG bytes.
+    /// `0`: the UI codec infers the dimensions from the JPEG bytes.
     pub fn remote_frame(&self) -> Option<ScreenFrame> {
         self.remote_rx.borrow().clone()
     }
@@ -245,11 +256,7 @@ impl Drop for NetHandle {
         // Stop the capture worker first so its callback thread cannot touch
         // the preview channel after we tear the runtime down.
         let capture = {
-            let mut share = self
-                .engine
-                .share
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut share = self.engine.share_lock();
             share.live.store(false, std::sync::atomic::Ordering::Relaxed);
             share.capture.take()
         };

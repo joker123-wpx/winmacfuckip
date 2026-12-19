@@ -1,0 +1,42 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    name: macOS app
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and bundle
+        run: bash scripts/bundle-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mira-macOS
+          path: dist/Mira-*.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --release
+      - name: Package exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\mira.exe dist\Mira.exe
+          Compress-Archive -Force -Path dist\Mira.exe -DestinationPath dist\Mira-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mira-Windows-x64
+          path: dist/Mira-Windows-x64.zip
+          if-no-files-found: error

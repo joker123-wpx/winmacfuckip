@@ -23,7 +23,8 @@ pub const FIELD: Color32 = Color32::from_rgb(0xFB, 0xFA, 0xF6);
 pub const WHITE: Color32 = Color32::WHITE;
 
 // ---- type -----------------------------------------------------------------
-pub const TEXT: Color32 = Color32::from_rgb(0x1C, 0x20, 0x1B);
+pub const INK: Color32 = Color32::from_rgb(0x1C, 0x20, 0x1B);
+pub const TEXT: Color32 = INK;
 pub const MUTED: Color32 = Color32::from_rgb(0x6D, 0x72, 0x6A);
 pub const FAINT: Color32 = Color32::from_rgb(0x99, 0x9C, 0x94);
 pub const LINE: Color32 = Color32::from_rgb(0xDC, 0xDA, 0xD1);
@@ -125,7 +126,8 @@ pub fn install(ctx: &Context) {
 
     ctx.set_fonts(fonts);
 
-    let mut style = (*ctx.style()).clone();
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Light);
+    let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
     style.text_styles = [
         (TextStyle::Body, font(14.0, regular())),
         (TextStyle::Button, font(14.0, medium())),
@@ -183,10 +185,10 @@ pub fn install(ctx: &Context) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.4, TEXT);
     visuals.widgets.open.bg_fill = SURFACE;
     visuals.widgets.open.fg_stroke = Stroke::new(1.2, TEXT);
-    visuals.striped = false;
     style.visuals = visuals;
 
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Light, style.clone());
+    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 // ---- text helpers ----------------------------------------------------------
@@ -195,7 +197,7 @@ fn has_cjk(s: &str) -> bool {
     s.chars().any(|c| {
         matches!(
             c as u32,
-            0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x3000..=0x303F | 0x20000..=0x2FA1F
+            0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FA1F
         )
     })
 }

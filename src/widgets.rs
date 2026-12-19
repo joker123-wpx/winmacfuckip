@@ -5,7 +5,7 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, *};
 use eframe::egui::{
     self, pos2, vec2, Color32, CursorIcon, FontFamily, Id, Painter, Pos2, Rect, Response, Sense,
-    Shape, Stroke, Ui,
+    Shape, Stroke, Ui, Vec2,
 };
 
 pub const RADIUS: u8 = 13;

@@ -13,11 +13,19 @@
 //!   `Monitor::capture_image()` at the requested rate (xcap's ScreenCaptureKit
 //!   `VideoRecorder` is TCC-denied in this app's environment, the one-shot
 //!   display capture API works and is fast enough for HD sharing).
+//!   While the worker captures the next frame, the previous one is resized and
+//!   JPEG-encoded on a short-lived `mira-capture-encode` helper thread, so the
+//!   steady-state frame period is `max(capture, resize + encode)`; the box
+//!   filter and the RGBA->RGB conversion are also row-parallel across up to 5
+//!   helper threads.  `on_frame` is always called from the `mira-capture`
+//!   thread, never while holding a lock.
 //! * Every captured frame is downscaled with a separable area / box filter
 //!   (RGB only, RGBA is never upscaled), compared against the previous frame,
 //!   and only JPEG-encoded when it changed.  When the screen is static a
 //!   cached "heartbeat" frame is re-sent roughly once per second so late
-//!   viewers and the UI keep a live picture.
+//!   viewers and the UI keep a live picture.  Chroma sampling: 4:4:4 for
+//!   Smooth and Original; 4:2:2 for the real-time HD tier (see
+//!   [`sampling_factor`] for the measured rationale).
 //! * [`decode_jpeg`] uses `zune-jpeg` and always returns tightly packed RGBA.
 //!
 //! The public API in this module is frozen: the network and UI layers are
@@ -345,6 +353,7 @@ pub fn start_capture(
 
     // Probe once on the caller thread.  Retry a single time for transient
     // glitches (display wake-up, resolution change) before reporting failure.
+    let probe_started = Instant::now();
     let first_image = match probe_monitor.capture_image() {
         Ok(image) => image,
         Err(first_err) => {
@@ -355,6 +364,7 @@ pub fn start_capture(
             }
         }
     };
+    let first_capture_ms = probe_started.elapsed().as_secs_f64() * 1000.0;
     // `xcap::Monitor` is not `Send` on every platform (Windows holds an
     // HMONITOR), so the worker re-lists monitors itself and only the already
     // captured RGBA image is moved into the thread.
@@ -365,7 +375,15 @@ pub fn start_capture(
     let join = thread::Builder::new()
         .name("mira-capture".into())
         .spawn(move || {
-            capture_worker(monitor_index, quality, fps, stop_worker, on_frame, first_image);
+            capture_worker(
+                monitor_index,
+                quality,
+                fps,
+                stop_worker,
+                on_frame,
+                first_image,
+                first_capture_ms,
+            );
         })
         .map_err(|err| format!("无法启动屏幕捕获线程：{err}"))?;
 
@@ -490,6 +508,88 @@ impl ErrorLog {
     }
 }
 
+/// Holds the current monitor handle together with retry bookkeeping for the
+/// capture worker.  `xcap::Monitor` is created, used and dropped on the worker
+/// thread only (it is not `Send` on every platform).
+struct CaptureSource {
+    monitor_index: usize,
+    monitor: Option<xcap::Monitor>,
+    error_log: ErrorLog,
+    consecutive_errors: u32,
+}
+
+impl CaptureSource {
+    fn new(monitor_index: usize) -> Self {
+        Self {
+            monitor_index,
+            monitor: None,
+            error_log: ErrorLog::new(),
+            consecutive_errors: 0,
+        }
+    }
+
+    /// Capture one frame.  On failure the error is logged (rate limited) and
+    /// the back-off the caller should sleep before the next attempt is
+    /// returned; the worker never busy-loops on a broken display/permission.
+    fn capture(&mut self) -> Result<RgbaImage, Duration> {
+        if self.monitor.is_none() {
+            match acquire_monitor(self.monitor_index) {
+                Ok(found) => self.monitor = Some(found),
+                Err(message) => return Err(self.note(message, false)),
+            }
+        }
+        let result = match self.monitor.as_ref() {
+            Some(active) => active.capture_image(),
+            None => return Err(ERROR_BACKOFF),
+        };
+        match result {
+            Ok(image) => {
+                self.consecutive_errors = 0;
+                Ok(image)
+            }
+            Err(err) => {
+                let message = format!("屏幕捕获失败（将自动重试）：{err}");
+                Err(self.note(message, true))
+            }
+        }
+    }
+
+    fn note(&mut self, message: String, capture_failed: bool) -> Duration {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        self.error_log.log(&message);
+        if capture_failed && self.consecutive_errors >= 3 {
+            // Re-list displays: the display may have been reconfigured or
+            // hot-unplugged, so the cached handle can be stale.
+            self.monitor = None;
+        }
+        backoff_for(self.consecutive_errors)
+    }
+}
+
+/// Result handed back by the per-frame encoder thread: the processor is
+/// returned so all of its reusable buffers survive to the next frame.
+type EncodeResult = (FrameProcessor, Result<ProcessOutcome, String>);
+
+/// Hand one captured image to a short-lived encoder thread.  The thread owns
+/// the `FrameProcessor` for the duration of the resize + JPEG encode, which is
+/// what lets the capture worker poll the next frame at the same time.
+fn spawn_encoder(processor: FrameProcessor, image: RgbaImage) -> std::io::Result<JoinHandle<EncodeResult>> {
+    thread::Builder::new()
+        .name("mira-capture-encode".into())
+        .spawn(move || {
+            let mut processor = processor;
+            let result = processor.process(&image);
+            drop(image); // release the (up to 24 MB) RGBA capture before sending the result
+            (processor, result)
+        })
+}
+
+/// Capture worker.  It polls `capture_image()` at the target fps and overlaps
+/// that capture with the previous frame's downscale+encode on a helper thread,
+/// so the steady-state frame period is `max(capture, resize + encode)` instead
+/// of their sum.  `on_frame` is always invoked from this thread (never while
+/// holding a lock) for the first frame, every changed frame, and a cached
+/// heartbeat roughly once per second while the screen is static.
 fn capture_worker(
     monitor_index: usize,
     quality: Quality,
@@ -497,66 +597,106 @@ fn capture_worker(
     stop: Arc<AtomicBool>,
     on_frame: impl Fn(ScreenFrame) + Send + 'static,
     first_image: RgbaImage,
+    first_capture_ms: f64,
 ) {
     let fps = clamp_fps(fps);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
+    // Compare against a slightly earlier threshold so the *gap between emitted
+    // heartbeat frames* stays at or below ~1 s (we only check once per loop
+    // iteration, which itself takes up to one frame interval).
+    let heartbeat_threshold = HEARTBEAT_INTERVAL
+        .saturating_sub(interval)
+        .max(Duration::from_millis(250));
     let trace = trace_enabled();
-    let mut processor = FrameProcessor::new(quality);
-    let mut monitor: Option<xcap::Monitor> = None;
-    let mut pending_image = Some(first_image);
-    let mut error_log = ErrorLog::new();
-    let mut consecutive_errors: u32 = 0;
+    let mut source = CaptureSource::new(monitor_index);
+    let mut processor_slot: Option<FrameProcessor> = Some(FrameProcessor::new(quality));
+    let mut emitter = FrameEmitter::new();
+    let mut pending_image: Option<(RgbaImage, f64)> = Some((first_image, first_capture_ms));
     let mut last_emit: Option<Instant> = None;
+    let mut process_errors: u32 = 0;
+    let mut process_error_log = ErrorLog::new();
 
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let frame_start = Instant::now();
+        let frame_started = Instant::now();
 
-        // --- 1. Capture (the preflight image is used as the very first frame).
-        let image = if let Some(image) = pending_image.take() {
-            image
-        } else {
-            if monitor.is_none() {
-                match acquire_monitor(monitor_index) {
-                    Ok(found) => monitor = Some(found),
-                    Err(message) => {
-                        consecutive_errors = consecutive_errors.saturating_add(1);
-                        error_log.log(&message);
-                        sleep_interruptible(&stop, backoff_for(consecutive_errors));
+        // --- 1. The image to process this iteration.  Normally it was already
+        //        captured during the previous iteration while the encoder was
+        //        busy; on the first frame it is the preflight capture.
+        let (image, capture_ms) = match pending_image.take() {
+            Some(pair) => pair,
+            None => {
+                let capture_started = Instant::now();
+                match source.capture() {
+                    Ok(image) => (
+                        image,
+                        capture_started.elapsed().as_secs_f64() * 1000.0,
+                    ),
+                    Err(backoff) => {
+                        sleep_interruptible(&stop, backoff);
                         continue;
                     }
                 }
             }
-            let captured = match monitor.as_ref() {
-                Some(active) => active.capture_image(),
-                None => continue,
-            };
-            match captured {
+        };
+
+        // --- 2. Hand the image to the encoder thread; it owns the processor
+        //        while the heavy resize + JPEG encode runs in parallel.
+        let processor = match processor_slot.take() {
+            Some(processor) => processor,
+            None => FrameProcessor::new(quality),
+        };
+        let job = spawn_encoder(processor, image);
+
+        // --- 3. While the encoder works, capture the NEXT frame on this
+        //        worker thread.  This is what overlaps capture with encoding.
+        let mut next_pending: Option<(RgbaImage, f64)> = None;
+        let mut next_backoff: Option<Duration> = None;
+        if !stop.load(Ordering::Relaxed) {
+            let capture_started = Instant::now();
+            match source.capture() {
                 Ok(image) => {
-                    consecutive_errors = 0;
-                    image
+                    next_pending = Some((
+                        image,
+                        capture_started.elapsed().as_secs_f64() * 1000.0,
+                    ));
                 }
-                Err(err) => {
-                    consecutive_errors = consecutive_errors.saturating_add(1);
-                    error_log.log(&format!("屏幕捕获失败（将自动重试）：{err}"));
-                    if consecutive_errors >= 3 {
-                        // Re-list displays: the display may have been
-                        // reconfigured or hot-unplugged.
-                        monitor = None;
-                    }
-                    sleep_interruptible(&stop, backoff_for(consecutive_errors));
-                    continue;
+                Err(backoff) => next_backoff = Some(backoff),
+            }
+        }
+
+        // --- 4. Wait for the encoder thread and take the processor back.
+        let (returned_processor, outcome) = match job {
+            Ok(handle) => match handle.join() {
+                Ok(value) => value,
+                Err(_) => {
+                    eprintln!("[mira-capture] 编码线程异常退出，停止屏幕捕获");
+                    break;
                 }
+            },
+            Err(err) => {
+                // Thread creation failed (very unusual, e.g. process thread
+                // limit): rebuild a fresh processor next time, keep the freshly
+                // captured image, back off and retry.
+                eprintln!("[mira-capture] 无法启动编码线程（{err}），稍后重试");
+                processor_slot = Some(FrameProcessor::new(quality));
+                pending_image = next_pending;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                sleep_interruptible(&stop, backoff_for(2));
+                continue;
             }
         };
-        let capture_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        processor_slot = Some(returned_processor);
+        pending_image = next_pending;
 
-        // --- 2. Downscale (if needed), change detection, JPEG encode.
-        let process_started = Instant::now();
-        let outcome = processor.process(&image);
-        drop(image); // release the (up to 24 MB) RGBA capture before on_frame
+        // --- 5. Emit the frame, unless stop was requested while we were busy.
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         match outcome {
             Ok(ProcessOutcome::Changed {
                 jpeg,
@@ -565,7 +705,8 @@ fn capture_worker(
                 resize_time,
                 encode_time,
             }) => {
-                let frame = processor.build_frame(jpeg, width, height);
+                process_errors = 0;
+                let frame = emitter.emit(jpeg, width, height);
                 let seq = frame.seq;
                 let bytes = frame.jpeg.len();
                 on_frame(frame);
@@ -575,16 +716,17 @@ fn capture_worker(
                         "[mira-capture] seq={seq} capture={capture_ms:.1}ms resize={:.1}ms encode={:.1}ms work={:.1}ms bytes={bytes} dims={width}x{height} changed",
                         resize_time.as_secs_f64() * 1000.0,
                         encode_time.as_secs_f64() * 1000.0,
-                        process_started.elapsed().as_secs_f64() * 1000.0,
+                        (resize_time + encode_time).as_secs_f64() * 1000.0,
                     );
                 }
             }
             Ok(ProcessOutcome::Unchanged { resize_time }) => {
+                process_errors = 0;
                 let heartbeat_due = last_emit
-                    .map(|t| t.elapsed() >= HEARTBEAT_INTERVAL)
+                    .map(|t| t.elapsed() >= heartbeat_threshold)
                     .unwrap_or(true);
                 if heartbeat_due {
-                    if let Some(frame) = processor.build_heartbeat_frame() {
+                    if let Some(frame) = emitter.heartbeat() {
                         let seq = frame.seq;
                         let bytes = frame.jpeg.len();
                         let (width, height) = (frame.width, frame.height);
@@ -594,7 +736,7 @@ fn capture_worker(
                             eprintln!(
                                 "[mira-capture] seq={seq} capture={capture_ms:.1}ms resize={:.1}ms encode=0.0ms work={:.1}ms bytes={bytes} dims={width}x{height} heartbeat",
                                 resize_time.as_secs_f64() * 1000.0,
-                                process_started.elapsed().as_secs_f64() * 1000.0,
+                                resize_time.as_secs_f64() * 1000.0,
                             );
                         }
                     }
@@ -606,15 +748,25 @@ fn capture_worker(
                 }
             }
             Err(message) => {
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                error_log.log(&message);
-                sleep_interruptible(&stop, backoff_for(consecutive_errors));
+                process_errors = process_errors.saturating_add(1);
+                process_error_log.log(&message);
+                if let Some(backoff) = next_backoff {
+                    sleep_interruptible(&stop, backoff);
+                } else {
+                    sleep_interruptible(&stop, backoff_for(process_errors));
+                }
                 continue;
             }
         }
 
-        // --- 3. Pace to the target fps.  If we are behind, go straight on.
-        let elapsed = frame_start.elapsed();
+        // Capture-ahead failed: wait its back-off before trying again.
+        if let Some(backoff) = next_backoff {
+            sleep_interruptible(&stop, backoff);
+            continue;
+        }
+
+        // --- 6. Pace to the target fps.  If we are behind, go straight on.
+        let elapsed = frame_started.elapsed();
         if elapsed < interval {
             sleep_interruptible(&stop, interval - elapsed);
         }
@@ -622,7 +774,7 @@ fn capture_worker(
 }
 
 // ---------------------------------------------------------------------------
-// Per-frame processing: downscale, change detection, encode, heartbeat state
+// Per-frame processing: downscale, change detection, JPEG encode
 // ---------------------------------------------------------------------------
 
 enum ProcessOutcome {
@@ -638,8 +790,62 @@ enum ProcessOutcome {
     },
 }
 
-/// Stateful frame pipeline owned by the capture worker (no globals, so several
-/// captures can run concurrently, each with independent buffers).
+/// Worker-owned sequence counter and last-JPEG cache.
+///
+/// `seq` starts at 1 and increases by exactly one for every emitted frame
+/// (changed frames and static-screen heartbeats alike).  Heartbeats re-send the
+/// exact last JPEG bytes rather than re-encoding the identical screen.
+struct FrameEmitter {
+    seq: u64,
+    last_jpeg: Vec<u8>,
+    last_dims: (u32, u32),
+}
+
+impl FrameEmitter {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            last_jpeg: Vec::new(),
+            last_dims: (0, 0),
+        }
+    }
+
+    /// Build the next frame for freshly encoded JPEG bytes.
+    fn emit(&mut self, jpeg: Vec<u8>, width: u32, height: u32) -> ScreenFrame {
+        self.seq += 1;
+        self.last_jpeg = jpeg.clone();
+        self.last_dims = (width, height);
+        ScreenFrame {
+            seq: self.seq,
+            width,
+            height,
+            jpeg,
+            captured_at: Instant::now(),
+        }
+    }
+
+    /// Re-send the last encoded JPEG with a fresh seq/timestamp.  `None` before
+    /// the first frame has been encoded.
+    fn heartbeat(&mut self) -> Option<ScreenFrame> {
+        if self.last_jpeg.is_empty() || self.last_dims == (0, 0) {
+            return None;
+        }
+        self.seq += 1;
+        let (width, height) = self.last_dims;
+        Some(ScreenFrame {
+            seq: self.seq,
+            width,
+            height,
+            jpeg: self.last_jpeg.clone(),
+            captured_at: Instant::now(),
+        })
+    }
+}
+
+/// Stateful frame pipeline.  It is moved into the per-frame encoder thread and
+/// handed back afterwards, so the buffer allocations are reused across frames.
+/// No globals are involved: several captures can run concurrently, each with
+/// independent buffers.
 struct FrameProcessor {
     quality: Quality,
     /// Set while downscaling is required; `None` when encoding source size as-is.
@@ -653,10 +859,6 @@ struct FrameProcessor {
     rgb: Vec<u8>,
     prev_rgb: Vec<u8>,
     has_prev: bool,
-    /// Last JPEG sent, reused for static-screen heartbeats (no re-encode).
-    last_jpeg: Vec<u8>,
-    last_dims: (u32, u32),
-    seq: u64,
 }
 
 impl FrameProcessor {
@@ -670,9 +872,6 @@ impl FrameProcessor {
             rgb: Vec::new(),
             prev_rgb: Vec::new(),
             has_prev: false,
-            last_jpeg: Vec::new(),
-            last_dims: (0, 0),
-            seq: 0,
         }
     }
 
@@ -745,8 +944,6 @@ impl FrameProcessor {
         // reused as scratch for the next RGBA->RGB pass.
         std::mem::swap(&mut self.prev_rgb, &mut self.rgb);
         self.has_prev = true;
-        self.last_jpeg = jpeg.clone();
-        self.last_dims = (dst_w, dst_h);
 
         Ok(ProcessOutcome::Changed {
             jpeg,
@@ -755,29 +952,6 @@ impl FrameProcessor {
             resize_time,
             encode_time,
         })
-    }
-
-    /// Build the next `ScreenFrame` (assigns the next sequence number, 1-based).
-    fn build_frame(&mut self, jpeg: Vec<u8>, width: u32, height: u32) -> ScreenFrame {
-        self.seq += 1;
-        ScreenFrame {
-            seq: self.seq,
-            width,
-            height,
-            jpeg,
-            captured_at: Instant::now(),
-        }
-    }
-
-    /// Re-send the last encoded JPEG with a fresh seq/timestamp.  Returns
-    /// `None` if nothing has been encoded yet.
-    fn build_heartbeat_frame(&mut self) -> Option<ScreenFrame> {
-        if self.last_jpeg.is_empty() || self.last_dims == (0, 0) {
-            return None;
-        }
-        let (width, height) = self.last_dims;
-        let jpeg = self.last_jpeg.clone();
-        Some(self.build_frame(jpeg, width, height))
     }
 }
 
@@ -797,11 +971,16 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_width: Option<u32>) -> (u32, u32) 
 
 fn sampling_factor(quality: Quality) -> SamplingFactor {
     match quality {
-        // 4:2:0 for the bandwidth-friendly tiers (fast encode, much smaller
-        // JPEG on screenshots) and full 4:4:4 for Original so coloured text and
-        // UI chrome stay crisp at native resolution.
-        Quality::Smooth | Quality::Hd => SamplingFactor::F_2_2,
-        Quality::Original => SamplingFactor::F_1_1,
+        // Full 4:4:4 at 720p and native resolution.  At Smooth the resize +
+        // encode still fits inside the capture time (measured ~15 ms work vs
+        // ~24 ms capture), and Original is encode-bound anyway; so coloured
+        // text and UI chrome stay crisp for ~15-20% more bytes than 4:2:0.
+        Quality::Smooth | Quality::Original => SamplingFactor::F_1_1,
+        // HD is the real-time tier: 4:2:2 keeps full horizontal chroma
+        // resolution while encoding in ~19 ms (vs ~27 ms for 4:4:4), leaving
+        // ~10 ms of headroom in a 30 fps budget (measured 29.5 fps at
+        // 1920x1260 on the M5 Pro test machine).
+        Quality::Hd => SamplingFactor::F_2_1,
     }
 }
 
@@ -839,12 +1018,68 @@ fn encode_rgb_to_jpeg(
 // RGBA -> RGB and area / box downscaler
 // ---------------------------------------------------------------------------
 
+/// Maximum number of helper threads for data-parallel pixel work.  The
+/// capture worker and the encoder thread are already running while the scaler
+/// works, so this is deliberately modest: 5 (the performance cores of an
+/// Apple Silicon M5 Pro) or fewer; `available_parallelism` caps it on smaller
+/// machines.  Set `MIRA_RESIZE_THREADS` (1..=8) to override for experiments.
+fn resize_worker_threads() -> usize {
+    if let Ok(value) = std::env::var("MIRA_RESIZE_THREADS") {
+        if let Ok(threads) = value.parse::<usize>() {
+            return threads.clamp(1, 8);
+        }
+    }
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 5)
+}
+
+/// Thread count worth using for a scaling job of this size.  Tiny frames stay
+/// on the calling thread (thread spawn would cost more than it saves).
+fn resize_threads_for(src_h: usize, dst_h: usize, dst_w: usize) -> usize {
+    let work = dst_w.saturating_mul(src_h.saturating_add(dst_h));
+    if work < 600_000 {
+        1
+    } else {
+        resize_worker_threads()
+    }
+}
+
 /// Convert tightly packed RGBA to tightly packed RGB, ignoring alpha (screen
-/// capture is opaque).  `out` is reused across frames.
+/// capture is opaque).  The output buffer is reused across frames; large
+/// (Original-tier) frames are converted in parallel by up to 5 threads.
 fn rgba_to_rgb(src: &[u8], out: &mut Vec<u8>) {
     let pixels = src.len() / 4;
-    out.clear();
-    out.resize(pixels * 3, 0);
+    let target_len = pixels * 3;
+    if out.len() != target_len {
+        out.resize(target_len, 0);
+    }
+    let threads = if pixels >= 400_000 {
+        resize_worker_threads()
+    } else {
+        1
+    };
+    if threads <= 1 {
+        rgba_to_rgb_slice(src, out);
+        return;
+    }
+    let chunk_pixels = pixels.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (src_chunk, out_chunk) in src
+            .chunks(chunk_pixels * 4)
+            .zip(out.chunks_mut(chunk_pixels * 3))
+        {
+            handles.push(scope.spawn(move || rgba_to_rgb_slice(src_chunk, out_chunk)));
+        }
+        for handle in handles {
+            handle.join().expect("rgba->rgb worker panicked");
+        }
+    });
+}
+
+fn rgba_to_rgb_slice(src: &[u8], out: &mut [u8]) {
     for (dst, px) in out.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
         dst[0] = px[0];
         dst[1] = px[1];
@@ -944,6 +1179,11 @@ impl AxisWeights {
 /// pass averages those rows and rounds once into the final RGB bytes.  Every
 /// destination pixel is the area-weighted mean of the source pixels it covers,
 /// which keeps small text crisp and avoids nearest-neighbour aliasing.
+///
+/// Both passes are embarrassingly parallel over rows; at HD/Original sizes the
+/// rows are split across up to `resize_worker_threads()` scoped threads, which
+/// brings the HD downscale from ~26 ms to a few ms on an M5 Pro.  Small frames
+/// run single-threaded (see [`resize_threads_for`]).
 struct Scaler {
     src_w: usize,
     src_h: usize,
@@ -951,6 +1191,8 @@ struct Scaler {
     dst_h: usize,
     x_weights: AxisWeights,
     y_weights: AxisWeights,
+    /// Thread count chosen at construction for this geometry.
+    threads: usize,
 }
 
 impl Scaler {
@@ -962,56 +1204,147 @@ impl Scaler {
             dst_h,
             x_weights: AxisWeights::new(src_w, dst_w),
             y_weights: AxisWeights::new(src_h, dst_h),
+            threads: resize_threads_for(src_h, dst_h, dst_w),
         }
     }
 
     fn run(&self, src: &[u8], temp: &mut Vec<u16>, out: &mut Vec<u8>) {
+        self.run_with_threads(src, temp, out, self.threads);
+    }
+
+    /// Run the two passes with an explicit thread budget (`threads = 1` is the
+    /// plain sequential path; both paths produce byte-identical output).
+    fn run_with_threads(
+        &self,
+        src: &[u8],
+        temp: &mut Vec<u16>,
+        out: &mut Vec<u8>,
+        threads: usize,
+    ) {
         debug_assert_eq!(src.len(), self.src_w * self.src_h * 4);
         let row_stride = self.dst_w * 3;
 
+        // Reuse the allocations; every byte is overwritten by the two passes,
+        // so there is no need to zero-fill entire megabyte buffers per frame.
+        let temp_len = row_stride * self.src_h;
+        if temp.len() != temp_len {
+            temp.resize(temp_len, 0);
+        }
+        let out_len = row_stride * self.dst_h;
+        if out.len() != out_len {
+            out.resize(out_len, 0);
+        }
+
+        let threads = threads.max(1);
+        if threads <= 1 || self.src_h <= 1 || self.dst_h <= 1 {
+            self.horizontal_rows(src, temp, 0, self.src_h);
+            self.vertical_rows(temp, out, 0, self.dst_h);
+            return;
+        }
+
         // Horizontal pass: RGBA rows -> u16 RGB rows (average * 256).
-        temp.clear();
-        temp.resize(row_stride * self.src_h, 0);
-        for y in 0..self.src_h {
-            let src_row = &src[y * self.src_w * 4..(y + 1) * self.src_w * 4];
-            let dst_row = &mut temp[y * row_stride..(y + 1) * row_stride];
-            for x in 0..self.dst_w {
+        let h_threads = threads.min(self.src_h);
+        let rows_per = self.src_h.div_ceil(h_threads).max(1);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut first_row = 0usize;
+            for chunk in temp.chunks_mut(rows_per * row_stride) {
+                let rows = chunk.len() / row_stride;
+                let start_row = first_row;
+                first_row += rows;
+                let this = self;
+                handles.push(scope.spawn(move || {
+                    this.horizontal_rows(src, chunk, start_row, rows)
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("resize horizontal worker panicked");
+            }
+        });
+
+        // Vertical pass: average u16 rows -> rounded RGB bytes.
+        let v_threads = threads.min(self.dst_h);
+        let rows_per = self.dst_h.div_ceil(v_threads).max(1);
+        let temp_slice: &[u16] = temp.as_slice();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut first_row = 0usize;
+            for chunk in out.chunks_mut(rows_per * row_stride) {
+                let rows = chunk.len() / row_stride;
+                let start_row = first_row;
+                first_row += rows;
+                let this = self;
+                handles.push(scope.spawn(move || {
+                    this.vertical_rows(temp_slice, chunk, start_row, rows)
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("resize vertical worker panicked");
+            }
+        });
+    }
+
+    /// Horizontal box pass for `rows` source rows starting at `start_row`.
+    fn horizontal_rows(
+        &self,
+        src: &[u8],
+        temp_chunk: &mut [u16],
+        start_row: usize,
+        rows: usize,
+    ) {
+        let row_stride = self.dst_w * 3;
+        let src_stride = self.src_w * 4;
+        for local_y in 0..rows {
+            let y = start_row + local_y;
+            let src_row = &src[y * src_stride..(y + 1) * src_stride];
+            let dst_row = &mut temp_chunk[local_y * row_stride..(local_y + 1) * row_stride];
+            for (x, dst) in dst_row.chunks_exact_mut(3).enumerate() {
                 let (first, ws) = self.x_weights.span(x);
+                // Source pointer walks forward one RGBA pixel per weight; every
+                // span covers at least one in-bounds source pixel.
+                let mut px = &src_row[first * 4..];
                 let mut r = 0u32;
                 let mut g = 0u32;
                 let mut b = 0u32;
-                for (k, &weight) in ws.iter().enumerate() {
-                    let px = &src_row[(first + k) * 4..];
+                for &weight in ws {
                     let weight = weight as u32;
                     r += weight * px[0] as u32;
                     g += weight * px[1] as u32;
                     b += weight * px[2] as u32;
+                    px = &px[4..];
                 }
-                let dst = &mut dst_row[x * 3..x * 3 + 3];
                 dst[0] = r as u16;
                 dst[1] = g as u16;
                 dst[2] = b as u16;
             }
         }
+    }
 
-        // Vertical pass: average u16 rows -> rounded RGB bytes.
-        out.clear();
-        out.resize(row_stride * self.dst_h, 0);
-        for y in 0..self.dst_h {
+    /// Vertical box pass for `rows` destination rows starting at `start_row`.
+    fn vertical_rows(
+        &self,
+        temp: &[u16],
+        out_chunk: &mut [u8],
+        start_row: usize,
+        rows: usize,
+    ) {
+        let row_stride = self.dst_w * 3;
+        for local_y in 0..rows {
+            let y = start_row + local_y;
             let (first, ws) = self.y_weights.span(y);
-            let dst_row = &mut out[y * row_stride..(y + 1) * row_stride];
-            for x in 0..self.dst_w {
+            let dst_row = &mut out_chunk[local_y * row_stride..(local_y + 1) * row_stride];
+            for (x, dst) in dst_row.chunks_exact_mut(3).enumerate() {
+                let mut idx = first * row_stride + x * 3;
                 let mut r = 0u32;
                 let mut g = 0u32;
                 let mut b = 0u32;
-                for (k, &weight) in ws.iter().enumerate() {
+                for &weight in ws {
                     let weight = weight as u32;
-                    let idx = (first + k) * row_stride + x * 3;
                     r += weight * temp[idx] as u32;
                     g += weight * temp[idx + 1] as u32;
                     b += weight * temp[idx + 2] as u32;
+                    idx += row_stride;
                 }
-                let dst = &mut dst_row[x * 3..x * 3 + 3];
                 dst[0] = ((r + 32768) >> 16) as u8;
                 dst[1] = ((g + 32768) >> 16) as u8;
                 dst[2] = ((b + 32768) >> 16) as u8;
@@ -1327,7 +1660,8 @@ mod tests {
             assert!(jpeg.len() > 2000, "suspiciously small JPEG: {}", jpeg.len());
             let jpeg_len = jpeg.len();
 
-            let frame = processor.build_frame(jpeg, width, height);
+            let mut emitter = FrameEmitter::new();
+            let frame = emitter.emit(jpeg, width, height);
             assert_eq!(frame.seq, 1);
             let decoded = decode_jpeg(&frame).expect("roundtrip decode");
             assert_eq!((decoded.width, decoded.height), (w as usize, h as usize));
@@ -1361,6 +1695,7 @@ mod tests {
         changed[(10 * w as usize + 10) * 4] ^= 0xFF;
 
         let mut processor = FrameProcessor::new(Quality::Hd);
+        let mut emitter = FrameEmitter::new();
         let img1 = RgbaImage::from_raw(w, h, first.clone()).unwrap();
         let out1 = processor.process(&img1).unwrap();
         let (jpeg, fw, fh) = match out1 {
@@ -1372,7 +1707,7 @@ mod tests {
             } => (jpeg, width, height),
             _ => panic!("first frame should be Changed"),
         };
-        let frame1 = processor.build_frame(jpeg, fw, fh);
+        let frame1 = emitter.emit(jpeg, fw, fh);
         assert_eq!(frame1.seq, 1);
         assert_eq!((frame1.width, frame1.height), (w, h));
         assert!(frame1.jpeg.len() > 500);
@@ -1385,7 +1720,7 @@ mod tests {
         ));
 
         // Heartbeat reuses the exact last JPEG bytes and keeps seq increasing.
-        let beat = processor.build_heartbeat_frame().unwrap();
+        let beat = emitter.heartbeat().unwrap();
         assert_eq!(beat.seq, 2);
         assert_eq!(beat.jpeg, frame1.jpeg);
         assert_eq!((beat.width, beat.height), (w, h));
@@ -1399,7 +1734,7 @@ mod tests {
                 height,
                 ..
             } => {
-                let frame3 = processor.build_frame(jpeg, width, height);
+                let frame3 = emitter.emit(jpeg, width, height);
                 assert_eq!(frame3.seq, 3);
                 assert_ne!(frame3.jpeg, frame1.jpeg);
             }
@@ -1439,7 +1774,8 @@ mod tests {
                 _ => panic!("first frame should be Changed"),
             };
             assert_eq!((width, height), dims, "{quality:?}");
-            let frame = processor.build_frame(jpeg, width, height);
+            let mut emitter = FrameEmitter::new();
+            let frame = emitter.emit(jpeg, width, height);
             let decoded = decode_jpeg(&frame).unwrap();
             assert_eq!((decoded.width as u32, decoded.height as u32), dims);
         }
@@ -1555,6 +1891,99 @@ mod tests {
             assert_eq!(decoded.width, w as usize);
             assert_eq!(decoded.height, h as usize);
             assert_eq!(decoded.rgba.len(), w as usize * h as usize * 4);
+        }
+    }
+
+    #[test]
+    fn decode_jpeg_accepts_unknown_frame_dimensions_from_the_header() {
+        // The net layer publishes remote frames as ScreenFrame { width: 0,
+        // height: 0, jpeg, .. } because only JPEG bytes travel on the wire.
+        // Zero dimensions mean "unknown": the size must come from the JPEG
+        // header, and only two non-zero, mismatching dimensions are an error.
+        let (w, h) = (64u16, 32u16);
+        let rgb: Vec<u8> = (0..w as usize * h as usize * 3)
+            .map(|i| (i * 29 % 256) as u8)
+            .collect();
+        let mut jpeg = Vec::new();
+        let encoder = Encoder::new(&mut jpeg, 88);
+        encoder.encode(&rgb, w, h, ColorType::Rgb).expect("test jpeg");
+
+        for (declared_w, declared_h) in [(0u32, 0u32), (0, 999), (999, 0)] {
+            let frame = ScreenFrame {
+                seq: 1,
+                width: declared_w,
+                height: declared_h,
+                jpeg: jpeg.clone(),
+                captured_at: Instant::now(),
+            };
+            let decoded = decode_jpeg(&frame).expect("unknown dims decode from header");
+            assert_eq!((decoded.width, decoded.height), (w as usize, h as usize));
+            assert_eq!(decoded.rgba.len(), w as usize * h as usize * 4);
+        }
+
+        // Both declared and non-zero, but wrong: reject.
+        let wrong = ScreenFrame {
+            seq: 2,
+            width: w as u32,
+            height: h as u32 + 1,
+            jpeg,
+            captured_at: Instant::now(),
+        };
+        assert!(decode_jpeg(&wrong).is_err());
+    }
+
+    #[test]
+    fn parallel_scaler_matches_sequential_output_byte_for_byte() {
+        // 640x400 -> 384x240 (the HD aspect ratio) with a pattern that has
+        // both gradients and sharp edges.  The row-split parallel path must be
+        // bit-identical to the single-threaded path for every thread count.
+        let (sw, sh) = (640u32, 400u32);
+        let (dw, dh) = (384u32, 240u32);
+        let src = rgba_from_fn(sw, sh, |x, y| {
+            let stripe = if (x / 7 + y / 11) % 3 == 0 { 60 } else { 0 };
+            let r = ((x * 255 / (sw - 1)).min(200) + stripe).min(255) as u8;
+            let g = (y * 255 / (sh - 1)) as u8;
+            let b = if (x + y) % 17 < 2 { 250 } else { 30 };
+            [r, g, b, 255]
+        });
+        let scaler = Scaler::new(sw as usize, sh as usize, dw as usize, dh as usize);
+        let mut seq_temp = Vec::new();
+        let mut seq_out = Vec::new();
+        scaler.run_with_threads(&src, &mut seq_temp, &mut seq_out, 1);
+        assert_eq!(seq_out.len(), (dw * dh * 3) as usize);
+        assert!(seq_out.iter().any(|&v| v != seq_out[0]));
+
+        for threads in [2usize, 3, 4, 8] {
+            let mut temp = Vec::new();
+            let mut out = Vec::new();
+            scaler.run_with_threads(&src, &mut temp, &mut out, threads);
+            assert_eq!(out, seq_out, "parallel output differs (threads={threads})");
+            assert_eq!(temp, seq_temp, "parallel temp differs (threads={threads})");
+        }
+    }
+
+    #[test]
+    fn rgba_to_rgb_parallel_slices_match_the_sequential_conversion() {
+        // Directly exercise the chunked converter used by the Original tier.
+        let pixels = 20_003usize; // odd count, last chunk is short
+        let src: Vec<u8> = (0..pixels * 4).map(|i| (i * 13 % 251) as u8).collect();
+        let mut expected = vec![0u8; pixels * 3];
+        rgba_to_rgb_slice(&src, &mut expected);
+        for chunk_pixels in [pixels.div_ceil(2), pixels.div_ceil(3), pixels.div_ceil(4)] {
+            let mut out = vec![0u8; pixels * 3];
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (src_chunk, out_chunk) in src
+                    .chunks(chunk_pixels * 4)
+                    .zip(out.chunks_mut(chunk_pixels * 3))
+                {
+                    handles.push(scope.spawn(move || rgba_to_rgb_slice(src_chunk, out_chunk)));
+                }
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+            });
+            assert_eq!(out, expected, "chunk_pixels={chunk_pixels}");
         }
     }
 }

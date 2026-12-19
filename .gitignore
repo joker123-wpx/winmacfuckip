@@ -1,5 +1,6 @@
 /target
+/dist/
 /.mira-build
-/dist/*.dmg
 *.dSYM
 .DS_Store
+*.bundle

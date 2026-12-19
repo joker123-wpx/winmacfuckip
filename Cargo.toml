@@ -2,7 +2,7 @@
 name = "mira"
 version = "0.1.0"
 edition = "2021"
-description = "Mira — LAN file transfer and HD screen sharing for Mac and Windows"
+description = "Mira — LAN file transfer, HD screen sharing and remote control for macOS and Windows"
 license = "Apache-2.0"
 repository = "https://github.com/joker123-wpx/winmacfuckip"
 default-run = "mira"

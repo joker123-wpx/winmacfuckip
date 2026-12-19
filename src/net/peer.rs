@@ -4,9 +4,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Instant;
 
-use crate::model::{Peer, Platform};
+use crate::model::Peer;
 
-use super::protocol::DEFAULT_TCP_PORT;
 
 /// A peer learned by UDP discovery expires after this long without a hello.
 pub(crate) const PEER_EXPIRE_AFTER: std::time::Duration = std::time::Duration::from_secs(6);
@@ -61,7 +60,7 @@ impl PeerTable {
     /// Handle a UDP discovery hello.  Manual peers stay manual and keep the
     /// address the user connected to; only their identity/sharing fields are
     /// refreshed.  Returns true when the visible peer set changed.
-    pub fn upsert_discovered(&mut self, mut peer: Peer) -> bool {
+    pub fn upsert_discovered(&mut self, peer: Peer) -> bool {
         let now = Instant::now();
         match self.entries.get_mut(&peer.id) {
             Some(entry) => {
@@ -84,7 +83,6 @@ impl PeerTable {
                 } else {
                     // Discovery updates the address from packet source IP +
                     // advertised TCP port, so DHCP changes are picked up.
-                    peer.addr = peer.addr;
                     if entry.peer != peer {
                         entry.peer = peer;
                         true
@@ -155,14 +153,6 @@ impl PeerTable {
         sort_peers(&mut peers);
         peers
     }
-
-    /// Promote any discovered peers to manual (used when a TCP hello arrives
-    /// from an address we only knew via UDP).  Currently handled by
-    /// `upsert_manual`; kept for clarity/tests.
-    #[allow(dead_code)]
-    pub fn all(&self) -> Vec<Peer> {
-        self.snapshot()
-    }
 }
 
 /// Clean an untrusted display name for a peer.  Control characters are
@@ -205,33 +195,50 @@ pub(crate) fn clean_device_name(raw: &str) -> Option<String> {
 /// Parse a user-supplied peer address:
 /// * `1.2.3.4` -> default port
 /// * `1.2.3.4:5000`
-/// * `::1` / `[::1]` -> default port
-/// * `[::1]:5000` and, leniently, `::1:5000`
+/// * `::1` / `[::1]` / `2001:db8::1` -> default port
+/// * `[::1]:5000`
+/// * lenient unbracketed IPv6 + port: `fe80::1:6000` -> `[fe80::1]:6000`
+///   (the host:port split is tried *before* the bare-IpAddr parse, so the
+///   documented IPv6+port form is not swallowed as a bare address with the
+///   default port; bare addresses whose last group is numeric, like `::1` or
+///   `2001:db8::1`, still parse as bare IPs because the prefix before the last
+///   colon is not a valid IP)
 pub(crate) fn parse_peer_addr(input: &str, default_port: u16) -> Option<SocketAddr> {
     let text = input.trim();
     if text.is_empty() {
         return None;
     }
-    // Standard "ip:port" or "[v6]:port".
+    // 1. Canonical SocketAddr: "1.2.3.4:5000", "[::1]:5000".
     if let Ok(addr) = text.parse::<SocketAddr>() {
         return if addr.port() == 0 { None } else { Some(addr) };
     }
-    // Bare IPv4 / IPv6 literal.
-    if let Ok(ip) = text.parse::<IpAddr>() {
-        return Some(SocketAddr::new(ip, default_port));
+    // 2. Bracketed bare IPv6: "[::1]" -> default port.
+    if text.starts_with('[') && text.ends_with(']') {
+        let inner = &text[1..text.len() - 1];
+        return inner
+            .parse::<Ipv6Addr>()
+            .ok()
+            .map(|ip| SocketAddr::new(IpAddr::V6(ip), default_port));
     }
-    let bracketed = text.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bracketed.parse::<Ipv6Addr>() {
-        return Some(SocketAddr::new(IpAddr::V6(ip), default_port));
-    }
-    // Lenient unbracketed IPv6 with a trailing port, e.g. "::1:47890".
+    // 3. Lenient unbracketed "IPv6:port" (e.g. "fe80::1:6000") before the bare
+    //    IP parse.  A bare IPv6 whose last hextet is numeric ("::1",
+    //    "2001:db8::1") has an invalid prefix before the final colon, so it
+    //    falls through to step 4 and gets the default port.
     if let Some((host, port)) = text.rsplit_once(':') {
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        if let (Ok(ip), Ok(port)) = (host.parse::<IpAddr>(), port.parse::<u16>()) {
-            if port != 0 {
-                return Some(SocketAddr::new(ip, port));
+        if !host.is_empty() && !port.is_empty() {
+            if let (Ok(ip), Ok(port)) = (host.parse::<IpAddr>(), port.parse::<u16>()) {
+                return if port == 0 {
+                    None
+                } else {
+                    Some(SocketAddr::new(ip, port))
+                };
             }
         }
+    }
+    // 4. Bare IPv4 / IPv6 literal -> default port.
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, default_port));
     }
     None
 }
@@ -265,11 +272,6 @@ pub(crate) fn detect_local_ip() -> String {
         }
     }
     "127.0.0.1".to_string()
-}
-
-/// Default port helper so callers/tests don't duplicate the constant.
-pub(crate) fn default_port() -> u16 {
-    DEFAULT_TCP_PORT
 }
 
 /// Build a peer from a validated `FromInfo` received over a TCP connection.
@@ -320,13 +322,10 @@ pub(crate) fn peer_from_hello(
     }
 }
 
-pub(crate) fn platform_label(platform: Platform) -> &'static str {
-    platform.label()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Platform;
 
     #[test]
     fn parse_addresses() {
@@ -357,6 +356,28 @@ mod tests {
         );
         assert_eq!(
             parse_peer_addr("fe80::1:6000", def),
+            Some("[fe80::1]:6000".parse().unwrap())
+        );
+        // Bare IPv6 addresses (numeric last hextet) still get the default port.
+        assert_eq!(
+            parse_peer_addr("2001:db8::1", def),
+            Some("[2001:db8::1]:47890".parse().unwrap())
+        );
+        assert_eq!(
+            parse_peer_addr("fe80::1", def),
+            Some("[fe80::1]:47890".parse().unwrap())
+        );
+        // Lenient IPv6+port forms.
+        assert_eq!(
+            parse_peer_addr("::1:6000", def),
+            Some("[::1]:6000".parse().unwrap())
+        );
+        assert_eq!(
+            parse_peer_addr("2001:db8::1:47890", def),
+            Some("[2001:db8::1]:47890".parse().unwrap())
+        );
+        assert_eq!(
+            parse_peer_addr("[fe80::1]:6000", def),
             Some("[fe80::1]:6000".parse().unwrap())
         );
         assert_eq!(parse_peer_addr("", def), None);

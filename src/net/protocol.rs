@@ -15,6 +15,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::input::InputEvent;
 use crate::model::{FileMeta, Platform};
 
 pub const PROTOCOL_MAGIC: &str = "mira";
@@ -38,6 +39,11 @@ pub const FILE_CHUNK_SIZE: usize = 256 * 1024;
 pub const MAX_FILES_PER_BATCH: usize = 2000;
 /// Upper bound on the summed size of a single offered batch (1 TiB).
 pub const MAX_TOTAL_BYTES: u64 = 1 << 40;
+
+/// Maximum remote-control input events in one `input` JSON message.
+pub const MAX_INPUT_EVENTS_PER_BATCH: usize = 256;
+/// Maximum characters of literal text in one `InputEvent::Text` event.
+pub const MAX_INPUT_TEXT_CHARS: usize = 4096;
 
 /// Framing / protocol error.
 #[derive(Debug)]
@@ -205,8 +211,59 @@ pub enum Message {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// Remote-control events from the viewer to the sharer, sent while a
+    /// `ScreenWatch` session is active.  At most
+    /// [`MAX_INPUT_EVENTS_PER_BATCH`] events per message; the whole message is
+    /// still a JSON frame (<= [`MAX_JSON_LEN`]).
+    Input {
+        events: Vec<InputEvent>,
+    },
     #[serde(other)]
     Unknown,
+}
+
+/// Validate a batch of remote-control events against the wire limits.
+///
+/// * at most [`MAX_INPUT_EVENTS_PER_BATCH`] events per message;
+/// * pointer/scroll coordinates and scroll deltas must be finite (NaN/inf are
+///   rejected; there is no meaningful value for them to inject);
+/// * `Text` must be at most [`MAX_INPUT_TEXT_CHARS`] characters.
+///
+/// The total JSON payload limit is enforced by the framing layer
+/// ([`MAX_JSON_LEN`]) before any message is parsed; callers that build a
+/// message locally should also make sure the encoded frame fits (the viewer
+/// chunks its queue accordingly).  Errors are concise Chinese text suitable
+/// for a Notice.
+pub fn validate_input_events(events: &[InputEvent]) -> Result<(), String> {
+    if events.len() > MAX_INPUT_EVENTS_PER_BATCH {
+        return Err(format!(
+            "单次最多发送 {MAX_INPUT_EVENTS_PER_BATCH} 个远程控制事件（收到 {} 个）",
+            events.len()
+        ));
+    }
+    for event in events {
+        let coords: &[(&str, f32)] = match event {
+            InputEvent::PointerMove { x, y } => &[("x", *x), ("y", *y)],
+            InputEvent::PointerButton { x, y, .. } => &[("x", *x), ("y", *y)],
+            InputEvent::Scroll { x, y, dx, dy } => &[("x", *x), ("y", *y), ("dx", *dx), ("dy", *dy)],
+            InputEvent::KeyTap { .. } => &[],
+            InputEvent::Text { text } => {
+                if text.chars().count() > MAX_INPUT_TEXT_CHARS {
+                    return Err(format!(
+                        "单条文本超过 {MAX_INPUT_TEXT_CHARS} 个字符的上限（收到 {} 个字符）",
+                        text.chars().count()
+                    ));
+                }
+                &[]
+            }
+        };
+        for (name, value) in coords {
+            if !value.is_finite() {
+                return Err(format!("远程控制坐标 {name} 不是有限数值，已拒绝"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A single decoded frame.  `payload` is the raw bytes of the frame body.
@@ -351,6 +408,7 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{KeyCode, Modifiers, MouseButton};
 
     #[test]
     fn hello_validation_requires_magic_and_version() {
@@ -453,5 +511,134 @@ mod tests {
         let err = read_frame(&mut cur).await.unwrap_err();
         assert!(matches!(err, FrameError::Io(_)));
         assert!(err.is_eof());
+    }
+
+    fn sample_input_events() -> Vec<InputEvent> {
+        vec![
+            InputEvent::PointerMove { x: 0.25, y: 0.75 },
+            InputEvent::PointerButton {
+                x: 5.0,
+                y: 0.5,
+                button: MouseButton::Left,
+                pressed: true,
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            },
+            InputEvent::PointerButton {
+                x: 0.5,
+                y: 0.5,
+                button: MouseButton::Right,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            },
+            InputEvent::Scroll {
+                x: 0.5,
+                y: 0.5,
+                dx: 0.0,
+                dy: -2.5,
+            },
+            InputEvent::KeyTap {
+                key: KeyCode::A,
+                modifiers: Modifiers {
+                    primary: true,
+                    ..Modifiers::default()
+                },
+            },
+            InputEvent::Text {
+                text: "你好，Mira!".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn input_message_json_roundtrip_and_shape() {
+        assert!(validate_input_events(&sample_input_events()).is_ok());
+        assert!(validate_input_events(&[]).is_ok());
+
+        let message = Message::Input {
+            events: sample_input_events(),
+        };
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["type"], "input");
+        assert_eq!(json["events"].as_array().unwrap().len(), 6);
+        assert_eq!(json["events"][0]["type"], "pointer_move");
+        assert_eq!(json["events"][5]["type"], "text");
+        assert_eq!(json["events"][1]["button"], "left");
+        assert_eq!(json["events"][4]["key"], "a");
+
+        let bytes = encode_json(&message).unwrap();
+        let decoded: Message = serde_json::from_slice(&bytes).unwrap();
+        match decoded {
+            Message::Input { events } => assert_eq!(events, sample_input_events()),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn input_validation_rejects_bad_batches() {
+        // Too many events: 256 is the limit, 257 is rejected.
+        let over_limit = vec![InputEvent::PointerMove { x: 0.25, y: 0.5 }; MAX_INPUT_EVENTS_PER_BATCH + 1];
+        let result = validate_input_events(&over_limit);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("最多发送"));
+        let empty = vec![InputEvent::PointerMove { x: 0.25, y: 0.5 }; MAX_INPUT_EVENTS_PER_BATCH];
+        assert!(validate_input_events(&empty).is_ok());
+
+        // Non-finite coordinates / deltas.
+        for bad in [
+            InputEvent::PointerMove { x: f32::NAN, y: 0.5 },
+            InputEvent::PointerMove { x: 0.5, y: f32::INFINITY },
+            InputEvent::PointerButton {
+                x: f32::NEG_INFINITY,
+                y: 0.5,
+                button: MouseButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::default(),
+            },
+            InputEvent::Scroll {
+                x: 0.5,
+                y: 0.5,
+                dx: 0.0,
+                dy: f32::NAN,
+            },
+            InputEvent::Scroll {
+                x: 0.5,
+                y: 0.5,
+                dx: f32::INFINITY,
+                dy: 0.0,
+            },
+        ] {
+            let result = validate_input_events(&[bad]);
+            assert!(result.is_err(), "non-finite coordinates must be rejected");
+            assert!(result.unwrap_err().contains("有限数值"));
+        }
+
+        // Text length limit is in characters, not bytes.
+        let at_limit = InputEvent::Text {
+            text: "字".repeat(MAX_INPUT_TEXT_CHARS),
+        };
+        assert!(validate_input_events(&[at_limit]).is_ok());
+        let over = InputEvent::Text {
+            text: "字".repeat(MAX_INPUT_TEXT_CHARS + 1),
+        };
+        let result = validate_input_events(&[over]);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("上限"));
+
+        // A valid batch can still be made to exceed the 1 MiB JSON frame limit;
+        // the framing writer refuses it (callers chunk around this).
+        let huge_text = InputEvent::Text {
+            text: "x".repeat(MAX_INPUT_TEXT_CHARS),
+        };
+        // 260 * 4096 chars (~1.06 MiB of JSON) is over the 1 MiB frame limit
+        // even though each event is individually valid.
+        let huge = Message::Input {
+            events: vec![huge_text; 260],
+        };
+        let err = encode_json(&huge).unwrap_err();
+        assert!(matches!(err, FrameError::Protocol(_)));
+        assert!(err.to_string().contains("超过上限"));
     }
 }

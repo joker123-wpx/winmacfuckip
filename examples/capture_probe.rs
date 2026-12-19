@@ -17,6 +17,9 @@
 //!                    mostly first frame + ~1 s heartbeat are expected)
 //!   --bench          run the JPEG sampling / encode / decode microbenchmark
 //!                    (4:4:4 vs 4:2:2 vs 4:2:0) and exit
+//!   --selftest       run real-capture edge-case checks (bad monitor index,
+//!                    fps=0 clamp, stop/drop semantics, concurrent captures,
+//!                    seq/dims invariants) and exit
 //!   --no-save        do not write sample JPEG/PNG files
 //!   --save-dir <D>   output directory for samples (default /tmp)
 //!
@@ -28,9 +31,10 @@
 //!
 //! This example is never part of `cargo test`: it needs a real display and
 //! screen-recording permission.
+//! `MIRA_RESIZE_THREADS=1..8` overrides the box-filter helper thread count.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,6 +58,7 @@ struct Args {
     monitor: usize,
     static_mode: bool,
     bench: bool,
+    selftest: bool,
     save: bool,
     save_dir: PathBuf,
 }
@@ -66,13 +71,14 @@ impl Default for Args {
             monitor: 0,
             static_mode: false,
             bench: false,
+            selftest: false,
             save: true,
             save_dir: PathBuf::from("/tmp"),
         }
     }
 }
 
-const USAGE: &str = "Usage: capture_probe [--seconds S] [--fps N] [--monitor N] [--static] [--bench] [--no-save] [--save-dir DIR] [--help]";
+const USAGE: &str = "Usage: capture_probe [--seconds S] [--fps N] [--monitor N] [--static] [--bench] [--selftest] [--no-save] [--save-dir DIR] [--help]";
 
 fn parse_args() -> Args {
     let mut args = Args::default();
@@ -101,6 +107,7 @@ fn parse_args() -> Args {
             }
             "--static" => args.static_mode = true,
             "--bench" => args.bench = true,
+            "--selftest" => args.selftest = true,
             "--no-save" => args.save = false,
             "--save-dir" => {
                 let value = argv.next().unwrap_or_else(|| fail("--save-dir needs a value"));
@@ -151,6 +158,10 @@ fn main() {
 
     if args.bench {
         run_bench(&args);
+        return;
+    }
+    if args.selftest {
+        run_selftest(&args);
         return;
     }
 
@@ -565,6 +576,384 @@ fn save_sample(dir: &PathBuf, quality: Quality, jpeg: &[u8], decoded: &DecodedFr
     ) {
         Ok(()) => println!("saved {} (decoded from the JPEG)", png_path.display()),
         Err(err) => eprintln!("could not write {}: {err}", png_path.display()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// --selftest: real-capture edge-case checks
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    seq: u64,
+    width: u32,
+    height: u32,
+    jpeg_len: usize,
+    received_at: Instant,
+}
+
+type SeenList = Arc<Mutex<Vec<Seen>>>;
+
+fn push_seen(sink: &SeenList, frame: &ScreenFrame) {
+    sink.lock().unwrap().push(Seen {
+        seq: frame.seq,
+        width: frame.width,
+        height: frame.height,
+        jpeg_len: frame.jpeg.len(),
+        received_at: Instant::now(),
+    });
+}
+
+fn seen_len(seen: &SeenList) -> usize {
+    seen.lock().map(|guard| guard.len()).unwrap_or(0)
+}
+
+/// Take the collected frames out of the shared list (frames arrive in callback
+/// order, which is emission order; seq is checked separately).
+fn take_seen(seen: &SeenList) -> Vec<Seen> {
+    seen.lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default()
+}
+
+fn wait_for_count(seen: &SeenList, target: usize, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if seen_len(seen) >= target {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Expected encoded dimensions for a source frame of `src_w x src_h`: never
+/// upscale, cap the width, floor the derived height (mirrors media::fit_dimensions).
+fn expected_dims(src_w: u32, src_h: u32, quality: Quality) -> (u32, u32) {
+    match quality.max_width() {
+        None => (src_w, src_h),
+        Some(max_w) if src_w <= max_w => (src_w, src_h),
+        Some(max_w) => {
+            let w = max_w.max(1);
+            let h = (((src_h as u64) * (w as u64)) / (src_w as u64)).max(1) as u32;
+            (w, h)
+        }
+    }
+}
+
+fn check(ok: bool, ok_message: &str, failure: &str, failures: &mut usize) {
+    if ok {
+        println!("ok   {ok_message}");
+    } else {
+        eprintln!("FAIL {failure}");
+        *failures += 1;
+    }
+}
+
+/// End-to-end edge-case checks against real captures.  Run with `--selftest`.
+fn run_selftest(args: &Args) {
+    println!("== media selftest — real capture, no test window ==");
+    let monitors = match list_monitors() {
+        Ok(monitors) => monitors,
+        Err(err) => {
+            eprintln!("FAIL list_monitors: {err}");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "list_monitors: {} monitor(s): {}",
+        monitors.len(),
+        monitors
+            .iter()
+            .map(|m| format!(
+                "[{}] {} {}x{} primary={}",
+                m.index, m.name, m.width, m.height, m.primary
+            ))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    if monitors.is_empty() || args.monitor >= monitors.len() {
+        eprintln!("FAIL: no usable monitor {} for selftest", args.monitor);
+        std::process::exit(1);
+    }
+    let monitor = args.monitor;
+    let src_dims = (monitors[monitor].width, monitors[monitor].height);
+    let mut failures = 0usize;
+
+    // 1. Out-of-range monitor index is rejected with a friendly Chinese error.
+    match start_capture(monitors.len() + 7, Quality::Smooth, 30, |_| {}) {
+        Err(err) => check(
+            err.contains("显示器"),
+            &format!("out-of-range monitor index -> Err: {err}"),
+            "out-of-range error message lacks 显示器",
+            &mut failures,
+        ),
+        Ok(handle) => {
+            handle.stop();
+            check(false, "", "out-of-range monitor index was accepted", &mut failures);
+        }
+    }
+
+    // 2. fps == 0 clamps to 5, the first frame arrives promptly with seq 1 and
+    //    the expected Smooth dimensions.
+    {
+        let seen: SeenList = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let started = Instant::now();
+        let handle = match start_capture(monitor, Quality::Smooth, 0, move |frame| {
+            push_seen(&sink, &frame)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                check(false, "", &format!("fps=0 start failed: {err}"), &mut failures);
+                std::process::exit(1);
+            }
+        };
+        let got = wait_for_count(&seen, 1, Duration::from_secs(3));
+        let first_delay_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let was_running = handle.is_running();
+        handle.stop();
+        let frames = take_seen(&seen);
+        let expected = expected_dims(src_dims.0, src_dims.1, Quality::Smooth);
+        let first_ok = frames.first().is_some_and(|f| {
+            f.seq == 1
+                && (f.width, f.height) == expected
+                && f.jpeg_len > 500
+                && f.width <= 1280
+        });
+        let summary = match frames.first() {
+            Some(f) => format!("seq=1 {}x{} {} bytes", f.width, f.height, f.jpeg_len),
+            None => "no frame".to_string(),
+        };
+        check(
+            got && first_ok && was_running && first_delay_ms < 1500.0,
+            &format!(
+                "fps=0 (clamped to 5): first frame [{summary}] in {first_delay_ms:.0} ms (expected {}x{}), running={was_running}, frames_received={}",
+                expected.0, expected.1, frames.len()
+            ),
+            "fps=0 clamp / first-frame / seq=1 / dims check failed",
+            &mut failures,
+        );
+    }
+
+    // 3. stop() before the first observed frame returns promptly and delivers
+    //    no callbacks after it returns.
+    {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        let started = Instant::now();
+        let handle = match start_capture(monitor, Quality::Hd, 30, move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                check(false, "", &format!("stop-before-first-frame start failed: {err}"), &mut failures);
+                std::process::exit(1);
+            }
+        };
+        handle.stop();
+        let stop_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let after_stop = count.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(200));
+        let later = count.load(Ordering::SeqCst);
+        check(
+            stop_ms < 1000.0 && after_stop == later,
+            &format!(
+                "stop before first frame: start+stop returned in {stop_ms:.0} ms, callbacks before/after={after_stop}/{later} (none after stop returned)"
+            ),
+            "stop-before-first-frame took too long or delivered a callback after returning",
+            &mut failures,
+        );
+    }
+
+    // 4. is_running() is true while the worker runs, and dropping the handle
+    //    stops it with no further callbacks and the expected HD dimensions.
+    {
+        let seen: SeenList = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let handle = match start_capture(monitor, Quality::Hd, 30, move |frame| {
+            push_seen(&sink, &frame)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                check(false, "", &format!("Hd drop-test start failed: {err}"), &mut failures);
+                std::process::exit(1);
+            }
+        };
+        let got = wait_for_count(&seen, 1, Duration::from_secs(3));
+        let was_running = handle.is_running();
+        let drop_started = Instant::now();
+        drop(handle);
+        let drop_ms = drop_started.elapsed().as_secs_f64() * 1000.0;
+        let after_drop = seen_len(&seen);
+        thread::sleep(Duration::from_millis(200));
+        let later = seen_len(&seen);
+        let frames = take_seen(&seen);
+        let expected = expected_dims(src_dims.0, src_dims.1, Quality::Hd);
+        let dims_ok = !frames.is_empty()
+            && frames
+                .iter()
+                .all(|f| (f.width, f.height) == expected && f.width <= 1920);
+        check(
+            got && was_running && after_drop == later && after_drop > 0 && drop_ms < 1000.0 && dims_ok,
+            &format!(
+                "Drop stops Hd worker: joined in {drop_ms:.1} ms, frames={after_drop}, extra callbacks after drop={}, all dims {}x{}={dims_ok}, is_running(mid-run)={was_running}",
+                later.saturating_sub(after_drop),
+                expected.0,
+                expected.1
+            ),
+            "Drop / is_running / dims check failed",
+            &mut failures,
+        );
+    }
+
+    // 5. seq is strictly 1..=n with no gaps for a normal Hd run (heartbeats
+    //    included); every frame has the HD dimensions.
+    {
+        let seen: SeenList = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let handle = match start_capture(monitor, Quality::Hd, 30, move |frame| {
+            push_seen(&sink, &frame)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                check(false, "", &format!("Hd seq-test start failed: {err}"), &mut failures);
+                std::process::exit(1);
+            }
+        };
+        thread::sleep(Duration::from_millis(1000));
+        handle.stop();
+        let frames = take_seen(&seen);
+        let seq_ok = !frames.is_empty()
+            && frames
+                .iter()
+                .enumerate()
+                .all(|(index, frame)| frame.seq == index as u64 + 1);
+        let expected = expected_dims(src_dims.0, src_dims.1, Quality::Hd);
+        let dims_ok = frames
+            .iter()
+            .all(|f| (f.width, f.height) == expected);
+        let gaps: Vec<f64> = frames
+            .windows(2)
+            .map(|pair| pair[1].received_at.duration_since(pair[0].received_at).as_secs_f64() * 1000.0)
+            .collect();
+        let mean_gap = if gaps.is_empty() {
+            0.0
+        } else {
+            gaps.iter().sum::<f64>() / gaps.len() as f64
+        };
+        check(
+            seq_ok && dims_ok,
+            &format!(
+                "seq is 1..={} with no gaps over a 1 s Hd run; all dims {}x{}={dims_ok}; mean gap {mean_gap:.1} ms",
+                frames.len(),
+                expected.0,
+                expected.1
+            ),
+            "seq monotonicity or HD dims check failed",
+            &mut failures,
+        );
+    }
+
+    // 6. Two concurrent captures are independent (both deliver frames with
+    //    their own dimensions).
+    {
+        let smooth_seen: SeenList = Arc::new(Mutex::new(Vec::new()));
+        let hd_seen: SeenList = Arc::new(Mutex::new(Vec::new()));
+        let smooth_sink = Arc::clone(&smooth_seen);
+        let hd_sink = Arc::clone(&hd_seen);
+        let smooth = match start_capture(monitor, Quality::Smooth, 30, move |frame| {
+            push_seen(&smooth_sink, &frame)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                check(false, "", &format!("concurrent Smooth start failed: {err}"), &mut failures);
+                std::process::exit(1);
+            }
+        };
+        let hd = match start_capture(monitor, Quality::Hd, 20, move |frame| {
+            push_seen(&hd_sink, &frame)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                smooth.stop();
+                check(false, "", &format!("concurrent Hd start failed: {err}"), &mut failures);
+                std::process::exit(1);
+            }
+        };
+        thread::sleep(Duration::from_millis(900));
+        let smooth_running = smooth.is_running();
+        let hd_running = hd.is_running();
+        smooth.stop();
+        hd.stop();
+        let smooth_frames = take_seen(&smooth_seen);
+        let hd_frames = take_seen(&hd_seen);
+        let smooth_expected = expected_dims(src_dims.0, src_dims.1, Quality::Smooth);
+        let hd_expected = expected_dims(src_dims.0, src_dims.1, Quality::Hd);
+        let smooth_ok = !smooth_frames.is_empty()
+            && smooth_frames
+                .iter()
+                .all(|f| (f.width, f.height) == smooth_expected && f.seq >= 1);
+        let hd_ok = !hd_frames.is_empty()
+            && hd_frames
+                .iter()
+                .all(|f| (f.width, f.height) == hd_expected && f.seq >= 1);
+        check(
+            smooth_running && hd_running && smooth_ok && hd_ok,
+            &format!(
+                "concurrent captures independent: Smooth frames={} dims {}x{} ok={smooth_ok}, Hd frames={} dims {}x{} ok={hd_ok}, both running mid-run={smooth_running}/{hd_running}",
+                smooth_frames.len(),
+                smooth_expected.0,
+                smooth_expected.1,
+                hd_frames.len(),
+                hd_expected.0,
+                hd_expected.1
+            ),
+            "concurrent captures check failed",
+            &mut failures,
+        );
+    }
+
+    // 7. Original keeps the native capture dimensions (no resize) and starts at seq 1.
+    {
+        let seen: SeenList = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let handle = match start_capture(monitor, Quality::Original, 30, move |frame| {
+            push_seen(&sink, &frame)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                check(false, "", &format!("Original start failed: {err}"), &mut failures);
+                std::process::exit(1);
+            }
+        };
+        let got = wait_for_count(&seen, 1, Duration::from_secs(4));
+        handle.stop();
+        let frames = take_seen(&seen);
+        let expected = expected_dims(src_dims.0, src_dims.1, Quality::Original);
+        let ok = frames.first().is_some_and(|f| {
+            f.seq == 1 && (f.width, f.height) == expected && f.width == src_dims.0
+        });
+        let summary = match frames.first() {
+            Some(f) => format!("seq={} {}x{} {} bytes", f.seq, f.width, f.height, f.jpeg_len),
+            None => "no frame".to_string(),
+        };
+        check(
+            got && ok,
+            &format!(
+                "Original: first frame [{summary}] keeps native {}x{} (list_monitors dims)",
+                expected.0, expected.1
+            ),
+            "Original native dimensions / seq=1 check failed",
+            &mut failures,
+        );
+    }
+
+    println!("\nselftest: {} check(s) failed", failures);
+    if failures > 0 {
+        std::process::exit(1);
     }
 }
 
