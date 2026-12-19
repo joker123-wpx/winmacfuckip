@@ -1,0 +1,5 @@
+/target
+/.mira-build
+/dist/*.dmg
+*.dSYM
+.DS_Store
